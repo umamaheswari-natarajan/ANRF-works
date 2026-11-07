@@ -23,7 +23,6 @@ class DiscretizeActionWrapper(gym.ActionWrapper):
     """Wraps continuous 2D/1D Box action spaces into a discrete set of cardinal movements for DQN."""
     def __init__(self, env):
         super().__init__(env)
-        
         # 5 Discrete actions: Right, Left, Up, Down, Stop
         self.discrete_actions = np.array([
             [ 1.0,  0.0],  # 0: Right
@@ -32,23 +31,20 @@ class DiscretizeActionWrapper(gym.ActionWrapper):
             [ 0.0, -1.0],  # 3: Down
             [ 0.0,  0.0],  # 4: Stop
         ], dtype=np.float32)
-        
         self.action_space = gym.spaces.Discrete(len(self.discrete_actions))
 
     def action(self, act):
         return self.discrete_actions[act]
+
 def flatten_obs(obs):
     """Flattens Dict observations (like PointMaze) or standard arrays into a 1D or 2D numpy array."""
     if isinstance(obs, dict):
         vals = list(obs.values())
         if len(vals[0].shape) == 1:
-            # Single observation dict -> concatenate to shape (state_dim,)
             return np.concatenate([np.array(v).flatten() for v in vals])
         else:
-            # Vectorized batch observation dict -> concatenate along feature axis to shape (num_envs, state_dim)
             return np.concatenate([np.array(v).reshape(v.shape[0], -1) for v in vals], axis=-1)
     return np.array(obs)
-
 
 class QNetwork(nn.Module):
     def __init__(self, state_dim, action_dim, hidden_size, use_layernorm=False):
@@ -68,23 +64,20 @@ class QNetwork(nn.Module):
 
     def forward(self, x, explore_sigma=0.0):
         features = self.feature_net(x)
-        
-        # Inject Hadamard Noise (Gaussian Dropout) directly into feature pass during rollout
         if explore_sigma > 0.0:
             noise = torch.randn_like(features) * explore_sigma
             features = features * (1.0 + noise)
-            
         q_values = self.final_layer(features)
         return q_values, features
 
-
 class TensorReplayBuffer:
-    def __init__(self, capacity, state_dim, is_discrete, device=torch.device("cpu")):
+    def __init__(self, capacity, state_dim, is_discrete, device=torch.device("cpu"), use_per=False):
         self.capacity = capacity
         self.device = device
         self.ptr = 0
         self.size = 0
         self.is_discrete = is_discrete
+        self.use_per = use_per
 
         state_shape = (capacity, 1) if is_discrete else (capacity, state_dim)
         state_dtype = torch.int64 if is_discrete else torch.float32
@@ -94,6 +87,11 @@ class TensorReplayBuffer:
         self.actions = torch.empty((capacity, 1), dtype=torch.int64, device=device)
         self.rewards = torch.empty((capacity, 1), dtype=torch.float32, device=device)
         self.dones = torch.empty((capacity, 1), dtype=torch.float32, device=device)
+
+        # Prioritized Experience Replay Array
+        if self.use_per:
+            self.priorities = torch.zeros((capacity, 1), dtype=torch.float32, device=device)
+            self.max_priority = 1.0
 
     def push(self, state, action, reward, next_state, done):
         if self.is_discrete:
@@ -107,22 +105,46 @@ class TensorReplayBuffer:
         self.rewards[self.ptr, 0] = reward
         self.dones[self.ptr, 0] = done
 
+        if self.use_per:
+            self.priorities[self.ptr, 0] = self.max_priority
+
         self.ptr = (self.ptr + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
-    def sample(self, batch_size):
-        idxs = torch.randint(0, self.size, size=(batch_size,), device=self.device)
+    def sample(self, batch_size, alpha=0.6, beta=0.4):
+        if self.use_per:
+            prios = self.priorities[:self.size].squeeze(1)
+            probs = prios ** alpha
+            probs /= probs.sum()
+            
+            idxs = torch.multinomial(probs, batch_size, replacement=True)
+            
+            # Importance Sampling weights
+            weights = (self.size * probs[idxs]) ** (-beta)
+            weights /= weights.max()
+            weights = weights.unsqueeze(1)
+        else:
+            idxs = torch.randint(0, self.size, size=(batch_size,), device=self.device)
+            weights = torch.ones((batch_size, 1), dtype=torch.float32, device=self.device)
+            
         return (
             self.states[idxs],
             self.actions[idxs],
             self.rewards[idxs],
             self.next_states[idxs],
-            self.dones[idxs]
+            self.dones[idxs],
+            idxs,
+            weights
         )
+        
+    def update_priorities(self, idxs, td_errors):
+        """Updates priorities based on newly calculated absolute TD Errors."""
+        if self.use_per:
+            self.priorities[idxs, 0] = td_errors.squeeze() + 1e-6
+            self.max_priority = max(self.max_priority, td_errors.max().item())
 
     def __len__(self):
         return self.size
-
 
 def process_states(states, state_dim, is_discrete, device):
     """Dynamically converts state inputs into tensors (One-Hot for Discrete, Float for Continuous/Dict)."""
@@ -131,9 +153,8 @@ def process_states(states, state_dim, is_discrete, device):
         return F.one_hot(state_tensor, num_classes=state_dim).to(torch.float32)
     return torch.as_tensor(states, dtype=torch.float32, device=device)
 
-
 def compute_annealed_sigma(moving_avg_return, cfg):
-    """Calculates return-driven auto-annealing for exploration sigma."""
+    """Calculates return-driven EXPONENTIAL auto-annealing for exploration sigma."""
     if "EXPLORATION_SIGMA_START" not in cfg:
         return cfg.get("EXPLORATION_SIGMA", 0.0)
 
@@ -142,12 +163,15 @@ def compute_annealed_sigma(moving_avg_return, cfg):
     sigma_start = cfg["EXPLORATION_SIGMA_START"]
     sigma_end = cfg.get("EXPLORATION_SIGMA_END", 0.01)
 
+    # Progress ranges from 0.0 (baseline) to 1.0 (solved)
     progress = np.clip((moving_avg_return - r_base) / (r_target - r_base + 1e-8), 0.0, 1.0)
-    return float(sigma_start + progress * (sigma_end - sigma_start))
-
+    
+    # Exponential Decay Profile (decay factor 5.0 creates a smooth L-curve)
+    decay_rate = 5.0
+    return float(sigma_end + (sigma_start - sigma_end) * np.exp(-decay_rate * progress))
 
 def compute_batch_loss(policy_net, target_net, batch, state_dim, is_discrete, gamma, train_sigma, use_hadamard):
-    states, actions, rewards, next_states, dones = batch
+    states, actions, rewards, next_states, dones, idxs, weights = batch
 
     if is_discrete:
         states = F.one_hot(states.squeeze(1), num_classes=state_dim).to(torch.float32)
@@ -162,10 +186,12 @@ def compute_batch_loss(policy_net, target_net, batch, state_dim, is_discrete, ga
         target = rewards + gamma * next_q * (1.0 - dones)
 
     delta = target - q_values
+    td_errors = torch.abs(delta).detach()  # Extracted for PER priority update
     clean_loss = delta ** 2 
 
     if not use_hadamard or train_sigma <= 0.0:
-        return clean_loss.mean(), q_values, target
+        weighted_loss = (clean_loss * weights).mean()
+        return weighted_loss, q_values, target, td_errors
 
     with torch.no_grad():
         w_b = target_net.final_layer.weight
@@ -177,9 +203,11 @@ def compute_batch_loss(policy_net, target_net, batch, state_dim, is_discrete, ga
     target_variance = (train_sigma ** 2) * (gamma ** 2) * target_var_sum
     bias_term = 2 * gamma * train_sigma * torch.abs(delta) * torch.sqrt(target_var_sum + 1e-8)
 
-    loss = (clean_loss + online_variance + target_variance + bias_term).mean()
-    return loss, q_values, target
-
+    # Compute bounds and apply IS weights from PER
+    total_loss = clean_loss + online_variance + target_variance + bias_term
+    weighted_loss = (total_loss * weights).mean()
+    
+    return weighted_loss, q_values, target, td_errors
 
 def save_aggregate_plots(histories, output_dir, tag):
     episodes = len(histories[0]["returns"])
@@ -196,7 +224,7 @@ def save_aggregate_plots(histories, output_dir, tag):
     plt.fill_between(x_axis, ret_mean - ret_std, ret_mean + ret_std, alpha=0.2, color="#1F77B4")
     plt.xlabel("Episode")
     plt.ylabel("Return")
-    plt.title(f"{tag} - Returns Over Episodes")
+    plt.title(f"{tag} Returns Over Episodes")
     plt.legend(loc="upper left")
     plt.grid(alpha=0.3)
     plt.savefig(output_dir / f"{tag}_returns.png", dpi=150)
@@ -208,12 +236,11 @@ def save_aggregate_plots(histories, output_dir, tag):
     plt.yscale("log")
     plt.xlabel("Episode")
     plt.ylabel("Loss (Log Scale)")
-    plt.title(f"{tag} - TD Loss Over Episodes")
+    plt.title(f"{tag} TD Loss Over Episodes")
     plt.legend(loc="upper right")
     plt.grid(alpha=0.3)
     plt.savefig(output_dir / f"{tag}_losses.png", dpi=150)
     plt.close()
-
 
 def save_summary_csv(results, output_dir, tag):
     csv_path = output_dir / f"{tag}_summary.csv"
@@ -221,7 +248,6 @@ def save_summary_csv(results, output_dir, tag):
         writer = csv.DictWriter(f, fieldnames=["seed", "episodes", "avg_return_last_100", "final_return"])
         writer.writeheader()
         writer.writerows(results)
-
 
 def run_training_pipeline(cfg):
     output_dir = Path(cfg["OUTPUT_DIR"])
@@ -234,19 +260,22 @@ def run_training_pipeline(cfg):
     train_sigma = cfg.get("TRAIN_SIGMA", 0.0)
     num_envs = cfg.get("NUM_ENVS", 4)
     target_episodes = cfg["EPISODES"]
+    
+    # PER configuration extraction
+    use_per = cfg.get("USE_PER", False)
+    per_alpha = cfg.get("PER_ALPHA", 0.6)
+    per_beta_start = cfg.get("PER_BETA_START", 0.4)
 
     for seed in cfg["SEEDS"]:
-        print(f"\nStarting {cfg['TAG']} | Seed: {seed} | Hadamard: {use_hadamard} | Envs: {num_envs}")
+        print(f"\nStarting {cfg['TAG']} | Seed: {seed} | PER: {use_per}")
         random.seed(seed)
         np.random.seed(seed)
         torch.manual_seed(seed)
 
-    # Check if base environment action space is continuous (Box)
         dummy_env = gym.make(cfg["ENV_NAME"], **cfg.get("ENV_KWARGS", {}))
         is_continuous_action = isinstance(dummy_env.action_space, gym.spaces.Box)
         dummy_env.close()
 
-        # Pass DiscretizeActionWrapper if action space is continuous Box
         wrappers = [DiscretizeActionWrapper] if is_continuous_action else None
 
         env = gym.make_vec(
@@ -279,14 +308,13 @@ def run_training_pipeline(cfg):
         target_net.load_state_dict(policy_net.state_dict())
 
         optimizer = torch.optim.Adam(policy_net.parameters(), lr=cfg["LR"])
-        buffer = TensorReplayBuffer(cfg["BUFFER_SIZE"], state_dim, is_discrete, device)
+        buffer = TensorReplayBuffer(cfg["BUFFER_SIZE"], state_dim, is_discrete, device, use_per=use_per)
 
         raw_states, _ = env.reset(seed=seed)
         states = flatten_obs(raw_states)
         
         episode_returns = []
         episode_losses = []
-        
         current_returns = np.zeros(num_envs)
         current_loss_sum = np.zeros(num_envs)
         current_loss_count = np.zeros(num_envs)
@@ -298,6 +326,9 @@ def run_training_pipeline(cfg):
         while episodes_completed < target_episodes:
             fraction = min(1.0, global_step / cfg["EPS_DECAY_STEPS"])
             epsilon = cfg["EPS_START"] + fraction * (cfg["EPS_END"] - cfg["EPS_START"])
+            
+            # Anneal PER Beta from Beta_start to 1.0
+            per_beta = min(1.0, per_beta_start + fraction * (1.0 - per_beta_start))
             
             current_avg_return = np.mean(moving_avg) if len(moving_avg) > 0 else cfg.get("BASELINE_RETURN", -500.0)
             current_explore_sigma = compute_annealed_sigma(current_avg_return, cfg)
@@ -317,7 +348,6 @@ def run_training_pipeline(cfg):
 
             next_states, rewards, terminated, truncated, next_infos = env.step(actions)
             
-            # Handle dictionary and array observations correctly during reset states
             true_next_states = next_states.copy() if not is_dict else {k: v.copy() for k, v in next_states.items()}
             
             if "_final_observation" in next_infos:
@@ -343,8 +373,10 @@ def run_training_pipeline(cfg):
             global_step += num_envs
 
             if len(buffer) >= cfg["MIN_BUFFER_SIZE"]:
-                batch = buffer.sample(cfg["BATCH_SIZE"])
-                loss_tensor, _, _ = compute_batch_loss(
+                # Fetch batch including PER weights and indices
+                batch = buffer.sample(cfg["BATCH_SIZE"], alpha=per_alpha, beta=per_beta)
+                
+                loss_tensor, _, _, td_errors = compute_batch_loss(
                     policy_net, target_net, batch, state_dim, is_discrete, 
                     cfg["GAMMA"], train_sigma, use_hadamard
                 )
@@ -352,6 +384,11 @@ def run_training_pipeline(cfg):
                 optimizer.zero_grad()
                 loss_tensor.backward()
                 optimizer.step()
+                
+                # Update PER priorities using absolute TD error
+                if use_per:
+                    idxs = batch[5]
+                    buffer.update_priorities(idxs, td_errors)
                 
                 loss_val = loss_tensor.item()
                 current_loss_sum += loss_val
