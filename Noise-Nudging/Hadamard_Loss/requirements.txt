@@ -1,0 +1,8 @@
+torch
+gymnasium
+gymnasium-robotics
+mujoco
+minatar
+numpy
+matplotlib
+tensorboard
